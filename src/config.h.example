@@ -1,10 +1,10 @@
 #pragma once
 
 // WiFi
-#define WIFI_SSID "ATTGpyJKmS"
-#define WIFI_PASS "cw7nqpsr?sun"
+#define WIFI_SSID "your_ssid"
+#define WIFI_PASS "your_password"
 
-// Location (Mobile, AL)
+// Location (latitude, longitude)
 #define HOME_LAT 30.6954
 #define HOME_LON -88.0399
 
