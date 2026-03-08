@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <SPI.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
 #include "config.h"
 #include "data/nws_client.h"
 #include "data/alert_manager.h"
@@ -14,6 +17,14 @@
 #include "ui/view_settings.h"
 
 TFT_eSPI tft = TFT_eSPI();
+
+// Touch on separate SPI bus (CYD: MOSI=32, MISO=39, CLK=25, CS=33, IRQ=36)
+#define TOUCH_SPI_MOSI 32
+#define TOUCH_SPI_MISO 39
+#define TOUCH_SPI_CLK  25
+#define TOUCH_SPI_CS   33
+#define TOUCH_IRQ      36
+XPT2046_Touchscreen ts(TOUCH_SPI_CS, TOUCH_IRQ);
 
 NWSClient nws;
 AlertManager alerts;
@@ -42,6 +53,7 @@ int touchX = 0;
 
 bool gridResolved = false;
 bool needsRedraw = true;
+int radarZoom = 7;  // 6=regional, 7=local (max for RainViewer)
 
 const Palette& currentPalette() {
     return settings.nightMode ? NIGHT_PALETTE : DAY_PALETTE;
@@ -82,7 +94,7 @@ void drawCurrentViewScreen() {
             drawForecastView(tft, nws.getForecast(), pal, settings.useCelsius);
             break;
         case VIEW_RADAR:
-            drawRadarView(tft, radar, pal);
+            drawRadarView(tft, radar, pal, radarZoom);
             break;
         case VIEW_ALERTS:
             drawAlertsView(tft, alerts, pal);
@@ -120,44 +132,74 @@ void drawCurrentViewScreen() {
 void fetchData(bool force = false) {
     unsigned long now = millis();
 
+    static unsigned long lastHeapLog = 0;
+    if (now - lastHeapLog >= 5000) {
+        Serial.printf("Heap: %u free, %u min\n", ESP.getFreeHeap(), ESP.getMinFreeHeap());
+        lastHeapLog = now;
+    }
+
     if (!gridResolved) {
+        static unsigned long lastGridAttempt = 0;
+        if (now - lastGridAttempt < 30000 && lastGridAttempt != 0) return;
+        lastGridAttempt = now;
         Serial.println("Resolving NWS gridpoint...");
         if (nws.resolveGridpoint(HOME_LAT, HOME_LON)) {
             gridResolved = true;
-            force = true; // fetch everything on first resolve
+            force = true;
         } else {
+            Serial.println("Gridpoint resolve failed, retry in 30s");
             return;
         }
     }
 
     if (force || now - lastCurrentFetch >= REFRESH_CURRENT) {
+        Serial.printf("Fetch current... heap: %u\n", ESP.getFreeHeap());
         nws.fetchCurrentConditions();
         lastCurrentFetch = now;
         needsRedraw = true;
+        yield();
     }
 
     if (force || now - lastForecastFetch >= REFRESH_FORECAST) {
+        Serial.printf("Fetch forecast... heap: %u\n", ESP.getFreeHeap());
         nws.fetchForecast();
         lastForecastFetch = now;
         needsRedraw = true;
+        yield();
     }
 
     if (force || now - lastAlertFetch >= REFRESH_ALERTS) {
+        Serial.printf("Fetch alerts... heap: %u\n", ESP.getFreeHeap());
         alerts.fetchAlerts(HOME_LAT, HOME_LON);
         lastAlertFetch = now;
         needsRedraw = true;
+        yield();
     }
 
     if (force || now - lastRadarFetch >= REFRESH_RADAR) {
-        radar.fetchTile(HOME_LAT, HOME_LON);
+        Serial.printf("Fetch radar... heap: %u\n", ESP.getFreeHeap());
+        radar.fetchTile(HOME_LAT, HOME_LON, radarZoom);
         lastRadarFetch = now;
         needsRedraw = true;
     }
 }
 
 void handleTouch() {
-    uint16_t tx, ty;
-    bool pressed = tft.getTouch(&tx, &ty);
+    bool pressed = ts.touched();
+    int tx = 0;
+
+    if (pressed) {
+        TS_Point p = ts.getPoint();
+        // Map touch coordinates to screen (320x240 landscape)
+        tx = map(p.x, 200, 3800, 0, 320);
+    }
+
+    // Periodic touch debug
+    static unsigned long lastTouchDebug = 0;
+    if (millis() - lastTouchDebug >= 2000) {
+        lastTouchDebug = millis();
+        Serial.printf("Touch poll: pressed=%d tx=%d\n", pressed, tx);
+    }
 
     if (pressed && !touchActive) {
         // Touch start
@@ -166,6 +208,7 @@ void handleTouch() {
         touchX = tx;
         lastTouchTime = millis();
         autoCycleActive = false;
+        Serial.printf("Touch start: x=%d view=%d\n", tx, currentView);
     }
 
     if (!pressed && touchActive) {
@@ -203,19 +246,49 @@ void handleTouch() {
                 needsRedraw = true;
             }
         } else {
-            // Short tap: navigate views
-            if (leftHalf) {
-                currentView = prevView(currentView);
+            // Short tap: zoom on radar, navigate on other views
+            if (currentView == VIEW_RADAR) {
+                if (leftHalf && radarZoom > 6) {
+                    radarZoom--;
+                    lastRadarFetch = 0; // force refetch next loop
+                    needsRedraw = true;
+                } else if (!leftHalf && radarZoom < 7) {
+                    radarZoom++;
+                    lastRadarFetch = 0; // force refetch next loop
+                    needsRedraw = true;
+                } else {
+                    // At zoom limit — navigate to adjacent view
+                    if (leftHalf) {
+                        currentView = prevView(currentView);
+                    } else {
+                        currentView = nextView(currentView);
+                    }
+                    needsRedraw = true;
+                }
             } else {
-                currentView = nextView(currentView);
+                if (leftHalf) {
+                    currentView = prevView(currentView);
+                } else {
+                    currentView = nextView(currentView);
+                }
+                needsRedraw = true;
             }
-            needsRedraw = true;
         }
     }
 }
 
 void setup() {
     Serial.begin(115200);
+    setenv("TZ", "CST6CDT,M3.2.0,M11.1.0", 1);
+    tzset();
+
+    // Extend watchdog timeout (default 5s too short during TLS + render)
+    esp_task_wdt_config_t wdt_config = {
+        .timeout_ms = 30000,
+        .idle_core_mask = 0x03,
+        .trigger_panic = true
+    };
+    esp_task_wdt_reconfigure(&wdt_config);
 
     // Backlight
     ledcAttach(TFT_BL_PIN, 5000, 8);
@@ -224,9 +297,10 @@ void setup() {
     tft.init();
     tft.setRotation(1); // landscape 320x240
 
-    // Touch calibration for CYD (typical values, may need adjustment)
-    uint16_t calData[5] = {300, 3600, 300, 3600, 1};
-    tft.setTouch(calData);
+    // Init touch on VSPI (separate from display on HSPI)
+    SPI.begin(TOUCH_SPI_CLK, TOUCH_SPI_MISO, TOUCH_SPI_MOSI, TOUCH_SPI_CS);
+    ts.begin();
+    ts.setRotation(1);
 
     tft.fillScreen(TFT_BLACK);
 
@@ -243,17 +317,31 @@ void setup() {
 
     // Connect WiFi
     tft.drawString("Connecting...", 160, 180, 2);
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
+
     int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    while (WiFi.status() != WL_CONNECTED && attempts < 40) {
         delay(500);
         attempts++;
+        if (attempts == 20) {
+            // Radio recycle halfway through
+            Serial.println("WiFi retry - recycling radio");
+            WiFi.disconnect(false);
+            WiFi.mode(WIFI_OFF);
+            delay(500);
+            WiFi.mode(WIFI_STA);
+            WiFi.begin(WIFI_SSID, WIFI_PASS);
+        }
     }
 
     if (WiFi.status() == WL_CONNECTED) {
         tft.fillRect(0, 170, 320, 30, TFT_BLACK);
         tft.setTextColor(TFT_GREEN, TFT_BLACK);
         tft.drawString("Connected!", 160, 180, 2);
+        Serial.printf("WiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
         delay(1000);
 
         // Initial data fetch
@@ -271,17 +359,22 @@ void setup() {
 void loop() {
     unsigned long now = millis();
 
-    // Reconnect WiFi if dropped
+    // Reconnect WiFi if dropped (auto-reconnect handles it, just skip fetches)
     if (WiFi.status() != WL_CONNECTED) {
-        WiFi.reconnect();
-        delay(5000);
+        static unsigned long lastReconnect = 0;
+        if (now - lastReconnect > 10000) {
+            Serial.println("WiFi lost, recycling radio...");
+            WiFi.disconnect(false);
+            WiFi.mode(WIFI_OFF);
+            delay(500);
+            WiFi.mode(WIFI_STA);
+            WiFi.begin(WIFI_SSID, WIFI_PASS);
+            lastReconnect = now;
+        }
+        delay(100);
         return;
     }
 
-    // Fetch data on schedule
-    fetchData();
-
-    // Handle touch
     handleTouch();
 
     // Resume auto-cycle after touch timeout
@@ -296,11 +389,18 @@ void loop() {
         needsRedraw = true;
     }
 
-    // Redraw if needed
+    // Redraw before fetch so UI updates are visible immediately
     if (needsRedraw) {
+        Serial.printf("Drawing view %d...\n", currentView);
+        yield();
         drawCurrentViewScreen();
+        yield();
+        Serial.println("Draw done");
         needsRedraw = false;
     }
+
+    // Fetch data on schedule (may block during HTTP)
+    fetchData();
 
     // Flashing warning border needs periodic redraw
     if (alerts.maxSeverity() == ALERT_WARNING && currentView != VIEW_SETTINGS) {
@@ -311,5 +411,5 @@ void loop() {
         }
     }
 
-    delay(50); // ~20Hz loop
+    delay(100); // ~10Hz loop, feeds WDT
 }

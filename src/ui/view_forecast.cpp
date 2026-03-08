@@ -51,8 +51,8 @@ void drawForecastView(TFT_eSPI& tft, const Forecast& fc, const Palette& pal, boo
     // Forecast text
     tft.setTextColor(pal.text, pal.bg);
     String shortFc = today.shortForecast;
-    if (shortFc.length() > 22) shortFc = shortFc.substring(0, 22);
-    tft.drawString(shortFc, 4, 72, 1);
+    if (shortFc.length() > 18) shortFc = shortFc.substring(0, 18);
+    tft.drawString(shortFc, 4, 72, 2);
 
     // Precip
     tft.setTextColor(pal.precip, pal.bg);
@@ -62,8 +62,8 @@ void drawForecastView(TFT_eSPI& tft, const Forecast& fc, const Palette& pal, boo
     // Wind
     tft.setTextColor(pal.wind, pal.bg);
     snprintf(buf, sizeof(buf), "Wind: %s %s", today.windSpeed.c_str(), today.windDirection.c_str());
-    if (strlen(buf) > 24) buf[24] = 0;
-    tft.drawString(buf, 4, 108, 1);
+    if (strlen(buf) > 20) buf[20] = 0;
+    tft.drawString(buf, 4, 108, 2);
 
     // --- Divider ---
     tft.drawFastVLine(158, 0, 240, pal.divider);
@@ -81,12 +81,13 @@ void drawForecastView(TFT_eSPI& tft, const Forecast& fc, const Palette& pal, boo
         const ForecastPeriod& p = fc.periods[i];
         int rowY = y + dayCount * 42;
 
-        // Day name (shortened)
+        // Day name (3-letter abbreviation)
         String dayName = p.name;
-        if (dayName.length() > 6) dayName = dayName.substring(0, 6);
+        if (dayName == "Today") dayName = "Tod";
+        else if (dayName.length() > 3) dayName = dayName.substring(0, 3);
         tft.setTextColor(pal.text, pal.bg);
         tft.setTextDatum(TL_DATUM);
-        tft.drawString(dayName, 164, rowY, 1);
+        tft.drawString(dayName, 164, rowY, 2);
 
         // Small icon
         WeatherIcon di = iconFromNWSUrl(p.icon);
@@ -108,7 +109,7 @@ void drawForecastView(TFT_eSPI& tft, const Forecast& fc, const Palette& pal, boo
         if (p.precipChance > 0) {
             tft.setTextColor(pal.precip, pal.bg);
             snprintf(buf, sizeof(buf), "%d%%", p.precipChance);
-            tft.drawString(buf, 290, rowY, 1);
+            tft.drawString(buf, 290, rowY, 2);
         }
 
         // Row divider

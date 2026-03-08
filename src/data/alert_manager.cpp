@@ -1,22 +1,8 @@
 #include "alert_manager.h"
+#include "http_util.h"
 #include "../config.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-
-String AlertManager::httpGet(const String& url) {
-    HTTPClient http;
-    http.begin(url);
-    http.addHeader("User-Agent", NWS_USER_AGENT);
-    http.addHeader("Accept", "application/geo+json");
-
-    int code = http.GET();
-    String body;
-    if (code == 200) {
-        body = http.getString();
-    }
-    http.end();
-    return body;
-}
 
 AlertSeverity AlertManager::parseSeverity(const String& s) {
     if (s == "Extreme" || s == "Severe") return ALERT_WARNING;
@@ -29,11 +15,31 @@ bool AlertManager::fetchAlerts(double lat, double lon) {
     String url = String(NWS_API_BASE) + "/alerts/active?point=" +
                  String(lat, 4) + "," + String(lon, 4);
 
-    String body = httpGet(url);
-    if (body.isEmpty()) return false;
+    HTTPClient http;
+    http.begin(getSecureClient(), url);
+    http.addHeader("User-Agent", NWS_USER_AGENT);
+    http.addHeader("Accept", "application/geo+json");
+    http.setTimeout(10000);
+
+    int code = http.GET();
+    if (code != 200) {
+        http.end();
+        return false;
+    }
+
+    // Filter to only fields we need
+    JsonDocument filter;
+    JsonObject fa = filter["features"][0]["properties"].to<JsonObject>();
+    fa["event"] = true;
+    fa["headline"] = true;
+    fa["severity"] = true;
+    fa["expires"] = true;
 
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, body);
+    DeserializationError err = deserializeJson(doc, *http.getStreamPtr(),
+        DeserializationOption::Filter(filter));
+    http.end();
+
     if (err) return false;
 
     JsonArray features = doc["features"];
@@ -64,6 +70,4 @@ AlertSeverity AlertManager::maxSeverity() const {
 }
 
 void AlertManager::purgeExpired() {
-    // Simple approach: rely on re-fetch to clear expired alerts
-    // NWS only returns active alerts, so next fetch replaces the list
 }

@@ -3,4 +3,4 @@
 #include "../data/radar_client.h"
 #include "palette.h"
 
-void drawRadarView(TFT_eSPI& tft, const RadarClient& radar, const Palette& pal);
+void drawRadarView(TFT_eSPI& tft, const RadarClient& radar, const Palette& pal, int zoom = 7);

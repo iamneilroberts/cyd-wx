@@ -9,6 +9,8 @@ struct NWSGridpoint {
     bool valid = false;
 };
 
+enum TempTrend { TREND_UNKNOWN, TREND_RISING, TREND_FALLING, TREND_STEADY };
+
 struct CurrentConditions {
     float temperature;     // in configured units
     float feelsLike;
@@ -18,6 +20,7 @@ struct CurrentConditions {
     float pressure;        // inHg
     String description;
     String icon;           // NWS icon URL (used to derive condition)
+    TempTrend trend = TREND_UNKNOWN;
     bool valid = false;
 };
 
@@ -52,6 +55,4 @@ private:
     NWSGridpoint _grid;
     CurrentConditions _current;
     Forecast _forecast;
-
-    String httpGet(const String& url);
 };

@@ -32,10 +32,26 @@ void drawCurrentView(TFT_eSPI& tft, const CurrentConditions& cond,
     // Temperature (large, right of icon)
     char buf[16];
     float dispTemp = toDisplayTemp(cond.temperature, celsius);
-    snprintf(buf, sizeof(buf), "%.0f%c", dispTemp, celsius ? 'C' : 'F');
+    snprintf(buf, sizeof(buf), "%.0f", dispTemp);
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(pal.text, pal.bg);
-    tft.drawString(buf, 100, 25, 7);
+    tft.drawString(buf, 100, 20, 6);  // font 6: large numeric
+    // Degree + unit
+    int tw = tft.textWidth(buf, 6);
+    snprintf(buf, sizeof(buf), "%c", celsius ? 'C' : 'F');
+    tft.drawString(buf, 100 + tw + 2, 20, 4);
+
+    // Temperature trend arrow
+    if (cond.trend == TREND_RISING) {
+        tft.setTextColor(pal.alertWarning, pal.bg);
+        tft.drawString("^", 280, 30, 4);
+    } else if (cond.trend == TREND_FALLING) {
+        tft.setTextColor(pal.precip, pal.bg);
+        tft.drawString("v", 280, 30, 4);
+    } else if (cond.trend == TREND_STEADY) {
+        tft.setTextColor(pal.textDim, pal.bg);
+        tft.drawString("-", 280, 30, 4);
+    }
 
     // Feels like
     float dispFeels = toDisplayTemp(cond.feelsLike, celsius);
@@ -56,9 +72,14 @@ void drawCurrentView(TFT_eSPI& tft, const CurrentConditions& cond,
     // Bottom stats row
     int y = 145;
     tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(pal.precip, pal.bg);
 
-    // Humidity
+    // Humidity (color-coded: green=comfortable, yellow=humid, red=oppressive)
+    uint16_t humColor;
+    if (cond.humidity <= 40)       humColor = 0x07E0; // green — dry/comfortable
+    else if (cond.humidity <= 60)  humColor = pal.accent; // cyan — normal
+    else if (cond.humidity <= 75)  humColor = 0xFFE0; // yellow — humid
+    else                           humColor = 0xFBE0; // orange — oppressive
+    tft.setTextColor(humColor, pal.bg);
     snprintf(buf, sizeof(buf), "Hum: %d%%", cond.humidity);
     tft.drawString(buf, 10, y, 2);
 

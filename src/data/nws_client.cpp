@@ -1,20 +1,45 @@
 #include "nws_client.h"
+#include "http_util.h"
 #include "../config.h"
+#include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 
-String NWSClient::httpGet(const String& url) {
+// Read response body with size limit to prevent OOM
+static String httpGet(const String& url, int maxLen = 32768) {
     HTTPClient http;
-    http.begin(url);
+    http.begin(getSecureClient(), url);
     http.addHeader("User-Agent", NWS_USER_AGENT);
     http.addHeader("Accept", "application/geo+json");
+    http.setTimeout(15000);
 
     int code = http.GET();
     String body;
     if (code == 200) {
-        body = http.getString();
+        int len = http.getSize();
+        if (len > maxLen) {
+            Serial.printf("NWS response too large: %d > %d\n", len, maxLen);
+        } else if (len == -1) {
+            // Chunked transfer: read with limit
+            WiFiClient* stream = http.getStreamPtr();
+            body.reserve(4096);
+            uint8_t chunk[512];
+            unsigned long start = millis();
+            while (stream->connected() && body.length() < (unsigned)maxLen && millis() - start < 15000) {
+                int avail = stream->available();
+                if (avail > 0) {
+                    int toRead = min((int)sizeof(chunk), min(avail, maxLen - (int)body.length()));
+                    int n = stream->readBytes(chunk, toRead);
+                    body.concat((char*)chunk, n);
+                } else {
+                    delay(1);
+                }
+            }
+        } else {
+            body = http.getString();
+        }
     } else {
-        Serial.printf("NWS GET %s -> %d\n", url.c_str(), code);
+        Serial.printf("NWS GET %d: %s\n", code, url.c_str());
     }
     http.end();
     return body;
@@ -24,41 +49,48 @@ bool NWSClient::resolveGridpoint(double lat, double lon) {
     String url = String(NWS_API_BASE) + "/points/" +
                  String(lat, 4) + "," + String(lon, 4);
 
-    String body = httpGet(url);
+    String body = httpGet(url, 4096);
     if (body.isEmpty()) return false;
 
+    JsonDocument filter;
+    JsonObject fp = filter["properties"].to<JsonObject>();
+    fp["gridId"] = true;
+    fp["gridX"] = true;
+    fp["gridY"] = true;
+    fp["observationStations"] = true;
+
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, body);
-    if (err) {
-        Serial.printf("NWS points parse error: %s\n", err.c_str());
-        return false;
-    }
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
 
     JsonObject props = doc["properties"];
     _grid.gridId = props["gridId"].as<String>();
     _grid.gridX = props["gridX"].as<int>();
     _grid.gridY = props["gridY"].as<int>();
-
-    // Get nearest observation station
     String stationsUrl = props["observationStations"].as<String>();
+
+    Serial.printf("NWS grid: %s %d,%d stations: %s\n",
+                  _grid.gridId.c_str(), _grid.gridX, _grid.gridY,
+                  stationsUrl.c_str());
+
+    // Get nearest observation station (response can be large, use filter)
     if (stationsUrl.length() > 0) {
-        String stBody = httpGet(stationsUrl);
-        if (!stBody.isEmpty()) {
+        body = httpGet(stationsUrl, 49152);
+        if (!body.isEmpty()) {
+            JsonDocument stFilter;
+            stFilter["features"][0]["properties"]["stationIdentifier"] = true;
+
             JsonDocument stDoc;
-            if (!deserializeJson(stDoc, stBody)) {
+            if (!deserializeJson(stDoc, body, DeserializationOption::Filter(stFilter))) {
                 JsonArray features = stDoc["features"];
                 if (features.size() > 0) {
-                    String stId = features[0]["properties"]["stationIdentifier"].as<String>();
-                    _grid.stationId = stId;
+                    _grid.stationId = features[0]["properties"]["stationIdentifier"].as<String>();
                 }
             }
         }
     }
 
     _grid.valid = _grid.gridId.length() > 0 && _grid.stationId.length() > 0;
-    Serial.printf("NWS grid: %s %d,%d station: %s\n",
-                  _grid.gridId.c_str(), _grid.gridX, _grid.gridY,
-                  _grid.stationId.c_str());
+    Serial.printf("NWS station: %s valid: %d\n", _grid.stationId.c_str(), _grid.valid);
     return _grid.valid;
 }
 
@@ -68,10 +100,9 @@ bool NWSClient::fetchCurrentConditions() {
     String url = String(NWS_API_BASE) + "/stations/" +
                  _grid.stationId + "/observations/latest";
 
-    String body = httpGet(url);
+    String body = httpGet(url, 16384);
     if (body.isEmpty()) return false;
 
-    // Filter to only extract fields we need (saves RAM on large responses)
     JsonDocument filter;
     JsonObject fProps = filter["properties"].to<JsonObject>();
     fProps["temperature"]["value"] = true;
@@ -85,19 +116,17 @@ bool NWSClient::fetchCurrentConditions() {
     fProps["icon"] = true;
 
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, body,
-        DeserializationOption::Filter(filter));
-    if (err) return false;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
 
     JsonObject props = doc["properties"];
 
-    // NWS returns values with unitCode; temperature in C
     float tempC = props["temperature"]["value"].as<float>();
     if (isnan(tempC)) return false;
 
-    _current.temperature = tempC * 9.0f / 5.0f + 32.0f; // store as F
+    float prevTemp = _current.temperature;
+    bool hadPrev = _current.valid;
+    _current.temperature = tempC * 9.0f / 5.0f + 32.0f;
 
-    // Feels like: prefer windChill, fall back to heatIndex, then actual temp
     JsonVariant wcVal = props["windChill"]["value"];
     JsonVariant hiVal = props["heatIndex"]["value"];
     if (!wcVal.isNull()) {
@@ -111,7 +140,6 @@ bool NWSClient::fetchCurrentConditions() {
     float humVal = props["relativeHumidity"]["value"].as<float>();
     _current.humidity = isnan(humVal) ? 0 : (int)humVal;
 
-    // Wind in km/h from NWS, convert to mph
     float windKmh = props["windSpeed"]["value"].as<float>();
     _current.windSpeed = isnan(windKmh) ? 0 : windKmh * 0.621371f;
 
@@ -126,12 +154,19 @@ bool NWSClient::fetchCurrentConditions() {
         _current.windDirection = "--";
     }
 
-    // Pressure in Pa, convert to inHg
     float pressurePa = props["barometricPressure"]["value"].as<float>();
     _current.pressure = isnan(pressurePa) ? 0 : pressurePa / 3386.39f;
 
     _current.description = props["textDescription"].as<String>();
     _current.icon = props["icon"].as<String>();
+
+    // Temperature trend: compare to previous reading
+    if (hadPrev) {
+        float delta = _current.temperature - prevTemp;
+        if (delta > 0.5f) _current.trend = TREND_RISING;
+        else if (delta < -0.5f) _current.trend = TREND_FALLING;
+        else _current.trend = TREND_STEADY;
+    }
     _current.valid = true;
 
     Serial.printf("NWS current: %.0fF %s\n", _current.temperature,
@@ -146,10 +181,9 @@ bool NWSClient::fetchForecast() {
                  _grid.gridId + "/" + String(_grid.gridX) + "," +
                  String(_grid.gridY) + "/forecast";
 
-    String body = httpGet(url);
+    String body = httpGet(url, 32768);
     if (body.isEmpty()) return false;
 
-    // Filter forecast to only fields we use
     JsonDocument filter;
     JsonObject fPeriod = filter["properties"]["periods"][0].to<JsonObject>();
     fPeriod["name"] = true;
@@ -162,9 +196,8 @@ bool NWSClient::fetchForecast() {
     fPeriod["probabilityOfPrecipitation"]["value"] = true;
 
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, body,
-        DeserializationOption::Filter(filter));
-    if (err) return false;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+    body = String(); // free immediately
 
     JsonArray periods = doc["properties"]["periods"];
     _forecast.count = 0;
@@ -180,7 +213,6 @@ bool NWSClient::fetchForecast() {
         fp.windDirection = p["windDirection"].as<String>();
         fp.icon = p["icon"].as<String>();
 
-        // Precip chance from probabilityOfPrecipitation
         JsonVariant precip = p["probabilityOfPrecipitation"]["value"];
         fp.precipChance = precip.isNull() ? 0 : precip.as<int>();
 

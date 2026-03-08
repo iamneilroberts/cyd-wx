@@ -31,6 +31,5 @@ private:
     WeatherAlert _alerts[MAX_ALERTS];
     int _count = 0;
 
-    String httpGet(const String& url);
     AlertSeverity parseSeverity(const String& s);
 };
